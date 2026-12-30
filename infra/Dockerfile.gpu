@@ -1,0 +1,54 @@
+# Ìran-Àyè CUDA 12.4 GPU Reconstruction Worker
+# Suitable for local NVIDIA GPUs (RTX 3060 / 4090 / L40S) and RunPod / Vast.ai pods.
+FROM nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-dev \
+    python3-pip \
+    git \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    build-essential \
+    cmake \
+    ninja-build \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
+    && update-alternatives --install /usr/bin/pip pip /usr/bin/pip3 1
+
+WORKDIR /workspace
+
+# Core PyTorch + CUDA 12.4
+RUN pip install --upgrade pip setuptools wheel && \
+    pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu124
+
+# Reconstruction stack: pycolmap, gsplat, Open3D, Shapely, LightGlue/HLOC dependencies
+RUN pip install \
+    pycolmap \
+    gsplat>=1.4.0 \
+    open3d>=0.18.0 \
+    trimesh \
+    shapely \
+    opencv-python-headless \
+    scipy \
+    scikit-image \
+    lpips \
+    timm \
+    transformers \
+    celery[redis] \
+    httpx \
+    pydantic
+
+COPY services/pipeline /workspace/services/pipeline
+RUN pip install -e /workspace/services/pipeline
+
+CMD ["celery", "-A", "iran_aye_pipeline.worker.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
