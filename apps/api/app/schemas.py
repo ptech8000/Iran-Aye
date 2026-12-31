@@ -30,7 +30,7 @@ class CalibrationOut(BaseModel):
 
 
 class CalibrationUpdateIn(BaseModel):
-    method: Literal["arkit", "unidepth", "manual_reference", "synthetic_metric"] = "manual_reference"
+    method: Literal["arkit", "unidepth", "manual_reference", "synthetic_metric", "camera_height_prior"] = "manual_reference"
     scale_multiplier: float = Field(gt=0.05, le=20.0)
     reference_points: list[list[float]] = Field(default_factory=list)
     reference_distance_m: float | None = Field(default=None, gt=0.0)

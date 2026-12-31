@@ -39,6 +39,7 @@ interface RoomViewportProps {
   onCalibrationPointsPicked: (p1: number[], p2: number[], measuredMeters: number) => void;
   onCameraMove: (pose: CameraPose2D) => void;
   onCursorCoords: (coords: { x: number; y: number; z: number } | null) => void;
+  onSceneBounds?: (bounds: { min: number[]; max: number[] }) => void;
 }
 
 interface ProjectedLabel {
@@ -74,6 +75,7 @@ export const RoomViewport: React.FC<RoomViewportProps> = ({
   onCalibrationPointsPicked,
   onCameraMove,
   onCursorCoords,
+  onSceneBounds,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const labelLayerRef = useRef<HTMLDivElement>(null);
@@ -113,12 +115,14 @@ export const RoomViewport: React.FC<RoomViewportProps> = ({
     onCalibrationPointsPicked,
     onCameraMove,
     onCursorCoords,
+    onSceneBounds,
   });
   callbacksRef.current = {
     onCreateMeasurement,
     onCalibrationPointsPicked,
     onCameraMove,
     onCursorCoords,
+    onSceneBounds,
   };
 
   // Three.js object refs
@@ -561,6 +565,25 @@ export const RoomViewport: React.FC<RoomViewportProps> = ({
         wireframeGroupRef.current = wireGroup;
         root.add(meshGroup);
         root.add(wireGroup);
+
+        // Auto-frame camera cleanly around the loaded metric room bounds
+        const box = new THREE.Box3().setFromObject(meshGroup);
+        if (!box.isEmpty()) {
+          const center = box.getCenter(new THREE.Vector3());
+          const size = box.getSize(new THREE.Vector3());
+          const radius = Math.max(size.length() * 0.65, 2.2);
+          const cam = cameraRef.current;
+          const ctrls = controlsRef.current;
+          if (cam && ctrls && stateRef.current.viewMode === 'dollhouse') {
+            cam.position.set(center.x + radius * 0.72, center.y + radius * 0.85, center.z + radius * 0.78);
+            ctrls.target.set(center.x, Math.max(0.4, center.y * 0.55), center.z);
+            ctrls.update();
+          }
+          callbacksRef.current.onSceneBounds?.({
+            min: [box.min.x, box.min.y, box.min.z],
+            max: [box.max.x, box.max.y, box.max.z],
+          });
+        }
         setLoadingState((s) => ({ ...s, mesh: false }));
       },
       undefined,

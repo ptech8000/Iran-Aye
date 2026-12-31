@@ -28,7 +28,12 @@ from .schemas import (
     ScanJobOut,
     StageUpdateWebhookIn,
 )
-from .services import dispatch_or_simulate_scan, ensure_demo_scene_seeded, load_floorplan_json
+from .services import (
+    dispatch_or_run_local_scan,
+    ensure_demo_scene_seeded,
+    import_gpu_bundle_zip,
+    load_floorplan_json,
+)
 
 
 @asynccontextmanager
@@ -76,7 +81,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "iran-aye-api",
-        "gpu_mode": "cloud_webhook" if settings.gpu_webhook_url else "local_preview",
+        "gpu_mode": "cloud_webhook" if settings.gpu_webhook_url else "local_cpu_sfm",
         "gpu_webhook_configured": bool(settings.gpu_webhook_url),
     }
 
@@ -158,8 +163,45 @@ async def upload_scan_video(
     job.progress_pct = 5
     db.commit()
 
-    asyncio.create_task(dispatch_or_simulate_scan(scan_id, rel_key, job.profile))
+    asyncio.create_task(dispatch_or_run_local_scan(scan_id, rel_key, job.profile))
 
+    loaded = _load_scan_full(db, scan_id)
+    assert loaded is not None
+    return loaded
+
+
+@app.post("/api/scans/{scan_id}/reprocess", response_model=ScanJobOut)
+async def reprocess_scan(scan_id: str, db: Session = Depends(get_db)) -> ScanJob:
+    """Re-run reconstruction on an already uploaded video."""
+    job = db.get(ScanJob, scan_id)
+    if not job or not job.video_object_key:
+        raise HTTPException(status_code=404, detail="Scan or source video not found")
+    video_path = settings.storage_dir / job.video_object_key
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Raw video file is missing from storage")
+
+    job.status = "extracting"
+    job.progress_pct = 5
+    db.commit()
+    asyncio.create_task(dispatch_or_run_local_scan(scan_id, job.video_object_key, job.profile))
+
+    loaded = _load_scan_full(db, scan_id)
+    assert loaded is not None
+    return loaded
+
+
+@app.post("/api/scans/{scan_id}/import-bundle", response_model=ScanJobOut)
+async def import_bundle(
+    scan_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> ScanJob:
+    """Import a `.zip` reconstruction bundle exported from Colab / Modal GPU."""
+    raw = await file.read()
+    try:
+        import_gpu_bundle_zip(scan_id, raw, db)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     loaded = _load_scan_full(db, scan_id)
     assert loaded is not None
     return loaded

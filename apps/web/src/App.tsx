@@ -45,6 +45,7 @@ export const App: React.FC = () => {
   const [renderLayer, setRenderLayer] = useState<RenderLayer>('hybrid');
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('metric');
   const [clipY, setClipY] = useState<number>(2.55); // slices ceiling off by default for crisp dollhouse peek
+  const [clipMaxY, setClipMaxY] = useState<number>(3.4);
 
   const [cameraPose, setCameraPose] = useState<CameraPose2D>({ x: 3.5, y: 3.2, z: 3.5, yawRad: -2.35 });
   const [cursorCoords, setCursorCoords] = useState<{ x: number; y: number; z: number } | null>(null);
@@ -222,7 +223,7 @@ export const App: React.FC = () => {
         <div className="topbar-right">
           <span className={`status-chip ${health?.gpu_webhook_configured ? 'cloud' : 'local'}`}>
             <Zap size={12} />
-            {health?.gpu_webhook_configured ? 'Cloud GPU Ready' : 'Local Preview Mode'}
+            {health?.gpu_webhook_configured ? 'Cloud GPU Ready' : 'Local CPU SfM + MVS'}
           </span>
           <button className="btn btn-primary" onClick={() => setShowUpload(true)}>
             <Plus size={15} /> New Phone Scan
@@ -297,6 +298,11 @@ export const App: React.FC = () => {
             }
             onCameraMove={setCameraPose}
             onCursorCoords={setCursorCoords}
+            onSceneBounds={(b) => {
+              const topY = Math.max(2.4, Number((b.max[1] + 0.35).toFixed(2)));
+              setClipMaxY(topY);
+              setClipY(Number(Math.min(topY, Math.max(2.1, b.max[1] - 0.12)).toFixed(2)));
+            }}
           />
 
           {/* Bottom Viewport Control Bar */}
@@ -346,9 +352,9 @@ export const App: React.FC = () => {
               <input
                 type="range"
                 min={0.5}
-                max={3.1}
+                max={clipMaxY}
                 step={0.05}
-                value={clipY}
+                value={Math.min(clipY, clipMaxY)}
                 onChange={(e) => setClipY(Number(e.target.value))}
               />
               <span className="mono-val">{formatLength(clipY, unitSystem)}</span>

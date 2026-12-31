@@ -38,6 +38,16 @@ export const api = {
       body: form,
     });
   },
+  reprocessScan: (scanId: string) =>
+    requestJson<ScanJob>(`/api/scans/${scanId}/reprocess`, { method: 'POST' }),
+  importBundle: (scanId: string, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return requestJson<ScanJob>(`/api/scans/${scanId}/import-bundle`, {
+      method: 'POST',
+      body: form,
+    });
+  },
   getFloorplan: (scanId: string) =>
     requestJson<FloorplanData>(`/api/scans/${scanId}/floorplan`),
   createMeasurement: (

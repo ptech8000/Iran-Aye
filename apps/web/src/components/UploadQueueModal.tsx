@@ -40,6 +40,16 @@ export const UploadQueueModal: React.FC<UploadQueueModalProps> = ({
 
     try {
       const created = await api.createScan(title.trim() || 'Room Scan', profile);
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        setProgressPct(60);
+        setCurrentStage('05_export');
+        const imported = await api.importBundle(created.id, file);
+        setProgressPct(100);
+        setUploading(false);
+        onScanCompleted(imported);
+        return;
+      }
+
       const unsubscribe = api.subscribeScanEvents(created.id, async (ev) => {
         setProgressPct(ev.progress_pct);
         setCurrentStage(ev.stage);
@@ -81,13 +91,13 @@ export const UploadQueueModal: React.FC<UploadQueueModalProps> = ({
             <strong>
               Compute Mode:{' '}
               {health?.gpu_webhook_configured
-                ? 'Cloud GPU Webhook (Modal / RunPod)'
-                : 'Local Preview Mode (No GPU Webhook Set)'}
+                ? 'Cloud GPU Webhook (Modal / RunPod · 2DGS)'
+                : 'Local CPU Reconstruction (OpenCV SIFT SfM + StereoSGBM)'}
             </strong>
             <p>
               {health?.gpu_webhook_configured
                 ? 'Uploads dispatch automatically to your deployed NVIDIA CUDA serverless worker.'
-                : 'Uploads run the full SSE stage flow locally with a preview scene. Deploy infra/modal_worker.py or run notebooks/iran_aye_colab.ipynb for real CUDA training.'}
+                : 'Uploads reconstruct your actual video locally via SIFT SfM + Left-Right StereoSGBM + voxel surface meshing. For photorealistic 2DGS, deploy infra/modal_worker.py or import a Colab .zip bundle.'}
             </p>
           </div>
         </div>
@@ -113,8 +123,8 @@ export const UploadQueueModal: React.FC<UploadQueueModalProps> = ({
                   onChange={(e) => setProfile(e.target.value as 'fast' | 'production')}
                   className="text-input"
                 >
-                  <option value="fast">Fast / Dev (T4 / RTX 3060 · 400k Gaussians)</option>
-                  <option value="production">Production (L40S / RTX 4090 · 1.0M Gaussians)</option>
+                  <option value="fast">Fast (56 keyframes · CPU / T4 GPU)</option>
+                  <option value="production">Production (76–200 keyframes · L40S / RTX 4090)</option>
                 </select>
               </label>
             </div>
@@ -124,11 +134,11 @@ export const UploadQueueModal: React.FC<UploadQueueModalProps> = ({
               <span>
                 {file
                   ? `${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)`
-                  : 'Select handheld phone video (.mp4 / .mov, 45–90 seconds)'}
+                  : 'Select phone video (.mp4 / .mov) OR Colab GPU bundle (.zip)'}
               </span>
               <input
                 type="file"
-                accept=".mp4,.mov,.m4v,.webm,video/*"
+                accept=".mp4,.mov,.m4v,.webm,.zip,video/*"
                 onChange={(e) => setFile(e.target.files?.[0] || null)}
               />
             </label>

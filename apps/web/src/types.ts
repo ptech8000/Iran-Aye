@@ -14,7 +14,7 @@ export interface StageRun {
 
 export interface Calibration {
   id: string;
-  method: 'arkit' | 'unidepth' | 'manual_reference' | 'synthetic_metric';
+  method: 'arkit' | 'unidepth' | 'manual_reference' | 'synthetic_metric' | 'camera_height_prior';
   scale_multiplier: number;
   reference_points: number[][];
   reference_distance_m?: number | null;
@@ -94,7 +94,7 @@ export interface CameraPose2D {
 export interface HealthResponse {
   status: string;
   service: string;
-  gpu_mode: 'cloud_webhook' | 'local_preview';
+  gpu_mode: 'cloud_webhook' | 'local_cpu_sfm' | 'local_preview';
   gpu_webhook_configured: boolean;
 }
 

@@ -1,16 +1,17 @@
-"""Business logic: demo scene seeding, cloud GPU dispatch, and local preview simulation."""
+"""Business logic: demo scene seeding, cloud GPU dispatch, and real local CV reconstruction."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import sys
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from .config import ROOT_DIR, settings
@@ -18,12 +19,13 @@ from .db import SessionLocal
 from .events import event_broker
 from .models import Calibration, Measurement, ScanJob, SceneAsset, StageRun
 
-# Ensure services/pipeline is importable even before editable install
 PIPELINE_PKG_DIR = ROOT_DIR / "services" / "pipeline"
 if str(PIPELINE_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_PKG_DIR))
 
+from iran_aye_pipeline.config import PipelineConfig  # noqa: E402
 from iran_aye_pipeline.demo_generator import generate_demo_room  # noqa: E402
+from iran_aye_pipeline.runner import run_pipeline  # noqa: E402
 
 DEMO_SCAN_ID = "demo-studio-living-room"
 
@@ -92,8 +94,6 @@ def ensure_demo_scene_seeded(db: Session) -> ScanJob:
                 reference_distance_m=2.10,
             )
         )
-
-        # Pre-seed two helpful architectural measurements so users see live 3D labels right away
         db.add(
             Measurement(
                 scene_asset_id=asset.id,
@@ -119,9 +119,64 @@ def ensure_demo_scene_seeded(db: Session) -> ScanJob:
     return existing
 
 
-async def dispatch_or_simulate_scan(scan_id: str, video_rel_key: str, profile: str) -> None:
+def persist_pipeline_result(scan_id: str, res_dict: dict[str, Any]) -> None:
+    """Persist completed real reconstruction artifacts & stage telemetry to DB."""
+    export = res_dict.get("export") or {}
+    fp = export.get("floorplan") or {}
+    alignment = res_dict.get("alignment") or {}
+    stages = res_dict.get("stages") or []
+
+    with SessionLocal() as db:
+        job = db.get(ScanJob, scan_id)
+        if not job:
+            return
+        job.status = "ready"
+        job.progress_pct = 100
+        job.completed_at = datetime.now(timezone.utc)
+
+        # Replace previous stage runs with accurate measured stage telemetry
+        db.execute(delete(StageRun).where(StageRun.scan_job_id == scan_id))
+        for st in stages:
+            db.add(
+                StageRun(
+                    scan_job_id=scan_id,
+                    stage_name=st["stage_name"],
+                    duration_sec=float(st.get("duration_sec", 0.0)),
+                    vram_peak_gb=float(st.get("vram_peak_gb", 0.0)),
+                    metrics=st.get("metrics", {}),
+                )
+            )
+
+        asset = db.scalar(select(SceneAsset).where(SceneAsset.scan_job_id == scan_id))
+        if asset is None:
+            asset = SceneAsset(scan_job_id=scan_id)
+            db.add(asset)
+
+        asset.splat_url = f"/storage/scans/{scan_id}/scene.spz"
+        asset.splat_ply_url = f"/storage/scans/{scan_id}/scene.ply"
+        asset.mesh_url = f"/storage/scans/{scan_id}/collision.glb"
+        asset.floorplan_url = f"/storage/scans/{scan_id}/floorplan.svg"
+        asset.floorplan_json_url = f"/storage/scans/{scan_id}/floorplan.json"
+        asset.bounds_min_max = {
+            "min": fp.get("bounds_min", []),
+            "max": fp.get("bounds_max", []),
+        }
+        asset.estimated_floor_area_sqm = float(fp.get("floor_area_sqm", 0.0))
+        db.flush()
+
+        cal = db.scalar(select(Calibration).where(Calibration.scene_asset_id == asset.id))
+        method = alignment.get("scale_method", "camera_height_prior")
+        if cal is None:
+            db.add(Calibration(scene_asset_id=asset.id, method=method, scale_multiplier=1.0))
+        else:
+            cal.method = method
+            cal.scale_multiplier = 1.0
+        db.commit()
+
+
+async def dispatch_or_run_local_scan(scan_id: str, video_rel_key: str, profile: str) -> None:
     """Dispatch scan job to Cloud GPU webhook (Modal/RunPod) if configured,
-    otherwise run a fast CPU demo-preview pipeline so the upload→SSE→3D flow works locally."""
+    otherwise execute the REAL local OpenCV+SciPy Multi-View Reconstruction pipeline."""
     if settings.gpu_webhook_url:
         video_url = f"{settings.api_callback_base_url}/storage/{video_rel_key}"
         callback_url = f"{settings.api_callback_base_url}/api/scans/{scan_id}/stage-update"
@@ -160,63 +215,119 @@ async def dispatch_or_simulate_scan(scan_id: str, video_rel_key: str, profile: s
             )
             return
 
-    # Local CPU mode (no GPU webhook configured): walk through all 5 stages and generate preview artifacts
-    stages_sim: list[tuple[str, str, int, dict[str, Any]]] = [
-        ("01_keyframes", "extracting", 18, {"mode": "local_preview", "selected_keyframes": 120}),
-        ("02_sfm", "sfm", 38, {"mode": "local_preview", "backend": "hloc_superpoint_lightglue"}),
-        ("03_metric_align", "aligning", 56, {"mode": "local_preview", "scale_method": "unidepth_v2"}),
-        ("04_train_splat", "training", 78, {"mode": "local_preview", "representation": "2dgs", "psnr_db": 29.8}),
-        ("05_export", "exporting", 92, {"mode": "local_preview", "format": "spz+glb+svg"}),
-    ]
-    for stage_name, status_label, pct, metrics in stages_sim:
-        await asyncio.sleep(0.55)
+    # Real Local CPU Computer Vision Reconstruction (NEVER fakes with demo room!)
+    loop = asyncio.get_running_loop()
+    video_path = settings.storage_dir / video_rel_key
+    out_dir = settings.storage_dir / "scans" / scan_id
+
+    def _progress_cb(stage: str, status_label: str, pct: int, metrics: dict[str, Any] | None = None) -> None:
         with SessionLocal() as db:
             job = db.get(ScanJob, scan_id)
-            if not job:
-                return
-            job.status = status_label
-            job.progress_pct = pct
-            db.add(StageRun(scan_job_id=scan_id, stage_name=stage_name, duration_sec=0.55, metrics=metrics))
-            db.commit()
-        await event_broker.publish(
-            scan_id,
-            {"scan_id": scan_id, "stage": stage_name, "status": status_label, "progress_pct": pct, "metrics": metrics},
+            if job:
+                job.status = status_label
+                job.progress_pct = pct
+                db.commit()
+        asyncio.run_coroutine_threadsafe(
+            event_broker.publish(
+                scan_id,
+                {
+                    "scan_id": scan_id,
+                    "stage": stage,
+                    "status": status_label,
+                    "progress_pct": pct,
+                    "metrics": metrics or {},
+                },
+            ),
+            loop,
         )
 
-    out_dir = settings.storage_dir / "scans" / scan_id
-    res = await asyncio.to_thread(generate_demo_room, out_dir, f"Scan {scan_id[:8]}", 22_000)
-    assert res.export is not None
-    fp = res.export.floorplan
+    try:
+        cfg = PipelineConfig.from_profile(profile)
+        res = await asyncio.to_thread(
+            run_pipeline,
+            video_path=video_path,
+            output_dir=out_dir,
+            config=cfg,
+            progress_callback=_progress_cb,
+        )
+        persist_pipeline_result(scan_id, res.to_dict())
+        await event_broker.publish(
+            scan_id,
+            {"scan_id": scan_id, "stage": "complete", "status": "ready", "progress_pct": 100},
+        )
+    except Exception as exc:
+        with SessionLocal() as db:
+            job = db.get(ScanJob, scan_id)
+            if job:
+                job.status = "failed"
+                db.add(
+                    StageRun(
+                        scan_job_id=scan_id,
+                        stage_name="local_reconstruction",
+                        error_log=str(exc),
+                    )
+                )
+                db.commit()
+        await event_broker.publish(
+            scan_id,
+            {"scan_id": scan_id, "stage": "failed", "status": "failed", "progress_pct": 0, "error": str(exc)},
+        )
 
-    with SessionLocal() as db:
-        job = db.get(ScanJob, scan_id)
-        if not job:
-            return
-        job.status = "ready"
-        job.progress_pct = 100
-        job.completed_at = datetime.now(timezone.utc)
 
-        asset = db.scalar(select(SceneAsset).where(SceneAsset.scan_job_id == scan_id))
-        if asset is None:
-            asset = SceneAsset(scan_job_id=scan_id)
-            db.add(asset)
+def import_gpu_bundle_zip(scan_id: str, zip_bytes: bytes, db: Session) -> SceneAsset:
+    """Import a `.zip` bundle produced by Colab/Modal GPU containing `.spz`, `.glb`, `floorplan.*`."""
+    scan_dir = settings.storage_dir / "scans" / scan_id
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    tmp_zip = scan_dir / "_imported_bundle.zip"
+    tmp_zip.write_bytes(zip_bytes)
+
+    wanted = {"scene.spz", "scene.ply", "collision.glb", "floorplan.svg", "floorplan.json", "scene_manifest.json"}
+    extracted: set[str] = set()
+    with zipfile.ZipFile(tmp_zip, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            base = Path(member.filename).name
+            if base in wanted:
+                (scan_dir / base).write_bytes(zf.read(member))
+                extracted.add(base)
+    tmp_zip.unlink(missing_ok=True)
+
+    if not extracted:
+        raise ValueError("Zip bundle did not contain any recognized artifacts (scene.spz, collision.glb, floorplan.json).")
+
+    job = db.get(ScanJob, scan_id)
+    if job is None:
+        raise ValueError("Scan job not found")
+    job.status = "ready"
+    job.progress_pct = 100
+    job.completed_at = datetime.now(timezone.utc)
+
+    asset = db.scalar(select(SceneAsset).where(SceneAsset.scan_job_id == scan_id))
+    if asset is None:
+        asset = SceneAsset(scan_job_id=scan_id)
+        db.add(asset)
+
+    if "scene.spz" in extracted:
         asset.splat_url = f"/storage/scans/{scan_id}/scene.spz"
+    if "scene.ply" in extracted:
         asset.splat_ply_url = f"/storage/scans/{scan_id}/scene.ply"
+    if "collision.glb" in extracted:
         asset.mesh_url = f"/storage/scans/{scan_id}/collision.glb"
+    if "floorplan.svg" in extracted:
         asset.floorplan_url = f"/storage/scans/{scan_id}/floorplan.svg"
+    if "floorplan.json" in extracted:
         asset.floorplan_json_url = f"/storage/scans/{scan_id}/floorplan.json"
-        asset.bounds_min_max = {"min": fp.bounds_min, "max": fp.bounds_max}
-        asset.estimated_floor_area_sqm = fp.floor_area_sqm
-        db.flush()
-
-        if asset.calibration is None:
-            db.add(Calibration(scene_asset_id=asset.id, method="unidepth", scale_multiplier=1.0))
-        db.commit()
-
-    await event_broker.publish(
-        scan_id,
-        {"scan_id": scan_id, "stage": "complete", "status": "ready", "progress_pct": 100},
-    )
+        fp = load_floorplan_json(scan_id)
+        if fp:
+            asset.estimated_floor_area_sqm = float(fp.get("floor_area_sqm", 0.0))
+            asset.bounds_min_max = {"min": fp.get("bounds_min", []), "max": fp.get("bounds_max", [])}
+    db.flush()
+    if asset.calibration is None:
+        db.add(Calibration(scene_asset_id=asset.id, method="unidepth", scale_multiplier=1.0))
+    db.commit()
+    db.refresh(asset)
+    return asset
 
 
 def load_floorplan_json(scan_id: str) -> dict[str, Any] | None:

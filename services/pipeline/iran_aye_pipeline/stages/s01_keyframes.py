@@ -92,6 +92,9 @@ def select_keyframes_from_scores(
     window_size = max(1, n // target)
     selected_indices: list[int] = []
     accum_flow = cfg.min_optical_flow_px  # always allow first good frame
+    median_sharp = float(np.median(sharpness_scores))
+    adaptive_min_sharp = min(cfg.min_laplacian_var, max(8.0, 0.25 * median_sharp))
+    skipped_in_a_row = 0
 
     for start in range(0, n, window_size):
         end = min(n, start + window_size)
@@ -100,13 +103,17 @@ def select_keyframes_from_scores(
         window_flow = sum(flow_magnitudes[i] for i in window_idxs)
         accum_flow += window_flow
 
-        if sharpness_scores[best_idx] < cfg.min_laplacian_var and selected_indices:
+        # Never drop more than 1 consecutive window so SfM maintains continuous visual overlap
+        if sharpness_scores[best_idx] < adaptive_min_sharp and selected_indices and skipped_in_a_row < 1:
+            skipped_in_a_row += 1
             continue
-        if accum_flow < cfg.min_optical_flow_px and selected_indices:
+        if accum_flow < cfg.min_optical_flow_px and selected_indices and skipped_in_a_row < 2:
+            skipped_in_a_row += 1
             continue
 
         selected_indices.append(best_idx)
         accum_flow = 0.0
+        skipped_in_a_row = 0
         if len(selected_indices) >= target:
             break
 

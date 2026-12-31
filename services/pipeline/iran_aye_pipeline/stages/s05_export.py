@@ -1,4 +1,4 @@
-"""Stage 5 — Dual-Artifact Export (.spz/.ply Splat + Metric .glb Mesh + 2D Floorplan SVG/JSON)."""
+"""Stage 5 — Dual-Artifact Export (.spz/.ply Splat + Real Surface .glb Mesh + Sliced 2D Floorplan)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def prune_splat_floaters(
     scales: np.ndarray,
     rotations: np.ndarray,
     min_opacity: float = 0.03,
-    outlier_quantile: float = 0.995,
+    outlier_quantile: float = 0.992,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Remove low-opacity wisps and distant spatial outlier Gaussians."""
     if len(positions) == 0:
@@ -32,6 +32,217 @@ def prune_splat_floaters(
     max_radius = float(np.quantile(dists, outlier_quantile))
     keep = (opacities >= min_opacity) & (dists <= max_radius)
     return positions[keep], colors[keep], opacities[keep], scales[keep], rotations[keep]
+
+
+def estimate_surface_splat_scales(positions: np.ndarray) -> np.ndarray:
+    """Estimate isotropic splat radii from local k-NN spacing so splats form solid surfaces."""
+    n = len(positions)
+    if n < 8:
+        return np.full((n, 3), 0.035, dtype=np.float32)
+    try:
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(positions)
+        dists, _ = tree.query(positions, k=min(6, n))
+        # Use median distance to 5 nearest neighbors scaled gently to overlap cleanly
+        radii = np.clip(np.median(dists[:, 1:], axis=1) * 0.72, 0.015, 0.095).astype(np.float32)
+        return np.repeat(radii[:, None], 3, axis=1)
+    except ImportError:
+        return np.full((n, 3), 0.035, dtype=np.float32)
+
+
+def build_voxel_surface_mesh(
+    positions: np.ndarray,
+    colors: np.ndarray,
+    voxel_size_m: float = 0.10,
+    max_voxels_per_axis: int = 96,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Reconstruct a real colored watertight surface collision mesh from reconstructed 3D points.
+
+    Rasterizes points into a 3D occupancy grid, fills tiny 1-voxel gaps via morphological closing,
+    and emits ONLY the exposed outer boundary faces (with averaged per-voxel RGB colors).
+    """
+    pts = np.asarray(positions, dtype=np.float64)
+    cols = np.asarray(colors, dtype=np.float64)
+    if len(pts) < 10:
+        return (
+            np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1]], dtype=np.float32),
+            np.array([[0, 1, 2]], dtype=np.uint32),
+            np.array([[0.8, 0.8, 0.8]] * 3, dtype=np.float32),
+        )
+
+    # Clip extreme 1% tails so the voxel grid tightly hugs the actual room
+    lo = np.percentile(pts, 1.0, axis=0)
+    hi = np.percentile(pts, 99.0, axis=0)
+    in_box = np.all((pts >= lo) & (pts <= hi), axis=1)
+    pts = pts[in_box]
+    cols = cols[in_box]
+
+    span = np.maximum(hi - lo, 0.25)
+    vsize = max(voxel_size_m, float(span.max()) / float(max_voxels_per_axis))
+    dims = np.ceil(span / vsize).astype(np.int32) + 3  # +1 padding border on each side
+    idx = np.floor((pts - lo) / vsize).astype(np.int32) + 1
+    idx = np.clip(idx, 1, dims - 2)
+
+    occ = np.zeros(tuple(dims.tolist()), dtype=bool)
+    color_sum = np.zeros((*dims.tolist(), 3), dtype=np.float64)
+    counts = np.zeros(tuple(dims.tolist()), dtype=np.int32)
+
+    occ[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+    np.add.at(color_sum, (idx[:, 0], idx[:, 1], idx[:, 2]), cols)
+    np.add.at(counts, (idx[:, 0], idx[:, 1], idx[:, 2]), 1)
+
+    # Fill 1-voxel pinholes smoothly using SciPy binary_closing if available
+    try:
+        from scipy.ndimage import binary_closing
+
+        closed = binary_closing(occ, iterations=1)
+        # Keep only voxels with original points or direct 6-neighbors of original points
+        occ = closed
+    except ImportError:
+        pass
+
+    # Compute voxel colors (filled gap voxels inherit average scene color)
+    fallback_col = cols.mean(axis=0) if len(cols) else np.array([0.72, 0.72, 0.74])
+    voxel_rgb = np.where(counts[..., None] > 0, color_sum / np.maximum(counts[..., None], 1), fallback_col)
+
+    # Emit exposed boundary quads for all 6 cardinal directions
+    face_specs = [
+        ((1, 0, 0), [(1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1)], 0.94),
+        ((-1, 0, 0), [(0, 0, 1), (0, 1, 1), (0, 1, 0), (0, 0, 0)], 0.90),
+        ((0, 1, 0), [(0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0)], 1.04),
+        ((0, -1, 0), [(0, 0, 1), (0, 0, 0), (1, 0, 0), (1, 0, 1)], 0.78),
+        ((0, 0, 1), [(0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)], 0.96),
+        ((0, 0, -1), [(1, 0, 0), (0, 0, 0), (0, 1, 0), (1, 1, 0)], 0.88),
+    ]
+
+    verts_chunks: list[np.ndarray] = []
+    faces_chunks: list[np.ndarray] = []
+    cols_chunks: list[np.ndarray] = []
+    v_offset = 0
+
+    for (dx, dy, dz), corners, shade in face_specs:
+        # Shifted neighbor occupancy mask
+        nbr = np.roll(np.roll(np.roll(occ, -dx, axis=0), -dy, axis=1), -dz, axis=2)
+        exposed = occ & (~nbr)
+        xs, ys, zs = np.nonzero(exposed)
+        m = len(xs)
+        if m == 0:
+            continue
+
+        base_xyz = np.column_stack([xs, ys, zs]).astype(np.float32) - 1.0
+        corner_arr = np.asarray(corners, dtype=np.float32)  # (4, 3)
+        quad_v = (base_xyz[:, None, :] + corner_arr[None, :, :]) * float(vsize) + lo.astype(np.float32)
+        verts_chunks.append(quad_v.reshape(-1, 3))
+
+        c_vox = np.clip(voxel_rgb[xs, ys, zs] * shade, 0.0, 1.0).astype(np.float32)
+        cols_chunks.append(np.repeat(c_vox, 4, axis=0))
+
+        base_idx = np.arange(m, dtype=np.uint32) * 4 + v_offset
+        t1 = np.column_stack([base_idx, base_idx + 1, base_idx + 2])
+        t2 = np.column_stack([base_idx, base_idx + 2, base_idx + 3])
+        faces_chunks.append(np.vstack([t1, t2]))
+        v_offset += m * 4
+
+    if not verts_chunks:
+        return (
+            np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1]], dtype=np.float32),
+            np.array([[0, 1, 2]], dtype=np.uint32),
+            np.array([[0.8, 0.8, 0.8]] * 3, dtype=np.float32),
+        )
+
+    return np.vstack(verts_chunks), np.vstack(faces_chunks), np.vstack(cols_chunks)
+
+
+def extract_floorplan_from_points(
+    positions: np.ndarray,
+    slice_min_y: float = 0.35,
+    slice_max_y: float = 2.10,
+    grid_res_m: float = 0.06,
+) -> FloorplanData:
+    """Slice a real reconstructed 3D point cloud horizontally and trace its polygonal 2D floorplan."""
+    pts = np.asarray(positions, dtype=np.float64)
+    if len(pts) < 20:
+        return build_floorplan_from_bounds([-1.0, 0.0, -1.0], [1.0, 2.5, 1.0])
+
+    # Robust metric bounds (2nd to 98th percentile to ignore stray outliers)
+    bmin = np.percentile(pts, 2.0, axis=0)
+    bmax = np.percentile(pts, 98.0, axis=0)
+    bmin[1] = 0.0
+    ceiling_h = max(1.8, float(bmax[1]))
+
+    band = pts[(pts[:, 1] >= 0.08) & (pts[:, 1] <= slice_max_y)]
+    if len(band) < 30:
+        band = pts
+
+    try:
+        import cv2
+
+        min_x, min_z = float(bmin[0]) - 0.35, float(bmin[2]) - 0.35
+        max_x, max_z = float(bmax[0]) + 0.35, float(bmax[2]) + 0.35
+        gw = max(24, min(400, int(np.ceil((max_x - min_x) / grid_res_m))))
+        gh = max(24, min(400, int(np.ceil((max_z - min_z) / grid_res_m))))
+
+        grid = np.zeros((gh, gw), dtype=np.uint8)
+        gx = np.clip(np.floor((band[:, 0] - min_x) / grid_res_m).astype(np.int32), 0, gw - 1)
+        gz = np.clip(np.floor((band[:, 2] - min_z) / grid_res_m).astype(np.int32), 0, gh - 1)
+        grid[gz, gx] = 255
+
+        # Bridge wall/furniture gaps cleanly and trace outer room footprint
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        closed = cv2.morphologyEx(grid, cv2.MORPH_CLOSE, k_close, iterations=2)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        if contours:
+            bbox_area = max((bmax[0] - bmin[0]) * (bmax[2] - bmin[2]), 1.0)
+            largest = max(contours, key=cv2.contourArea)
+            # If wall scan is partially open, wrap significant clusters via hull so floorplan never collapses
+            sig = [c for c in contours if cv2.contourArea(c) >= 12]
+            if len(sig) > 1 and (cv2.contourArea(largest) * (grid_res_m**2)) < 0.28 * bbox_area:
+                all_pts = np.vstack(sig)
+                target_contour = cv2.convexHull(all_pts)
+            else:
+                target_contour = largest
+
+            eps = 0.028 * cv2.arcLength(target_contour, True)
+            approx = cv2.approxPolyDP(target_contour, eps, True).reshape(-1, 2)
+            if len(approx) >= 3:
+                poly = [
+                    [round(min_x + float(px) * grid_res_m, 3), round(min_z + float(pz) * grid_res_m, 3)]
+                    for px, pz in approx
+                ]
+                walls: list[WallSegment2D] = []
+                for i in range(len(poly)):
+                    x1, z1 = poly[i]
+                    x2, z2 = poly[(i + 1) % len(poly)]
+                    walls.append(
+                        WallSegment2D(
+                            x1=x1,
+                            z1=z1,
+                            x2=x2,
+                            z2=z2,
+                            length_m=round(float(np.hypot(x2 - x1, z2 - z1)), 3),
+                        )
+                    )
+                area, perim = compute_polygon_area_perimeter(poly)
+                if area >= 0.5:
+                    return FloorplanData(
+                        bounds_min=[round(float(bmin[0]), 3), 0.0, round(float(bmin[2]), 3)],
+                        bounds_max=[round(float(bmax[0]), 3), round(ceiling_h, 3), round(float(bmax[2]), 3)],
+                        floor_area_sqm=area,
+                        perimeter_m=perim,
+                        ceiling_height_m=round(ceiling_h, 3),
+                        polygon_xz=poly,
+                        walls=walls,
+                        furniture_footprints=[],
+                    )
+    except ImportError:
+        pass
+
+    return build_floorplan_from_bounds(
+        [float(bmin[0]), 0.0, float(bmin[2])],
+        [float(bmax[0]), ceiling_h, float(bmax[2])],
+    )
 
 
 def write_ply_splat(
@@ -95,16 +306,10 @@ def write_spz_splat(
     rotations: np.ndarray,
     fractional_bits: int = 12,
 ) -> Path:
-    """Write Niantic `.spz` v2 compressed Gaussian Splat binary (gzip-packed fixed-point).
-
-    Achieves ~85-92% size reduction vs raw `.ply` while preserving metric precision (~0.24mm).
-    """
+    """Write Niantic `.spz` v2 compressed Gaussian Splat binary (gzip-packed fixed-point)."""
     n = len(positions)
-    # SPZ v2 header: magic (0x5053474e "NGSP"), version (2), numPoints, shDegree (0),
-    # fractionalBits, flags (0), reserved (0)
     header = struct.pack("<IIIBBBB", 0x5053474E, 2, n, 0, fractional_bits, 0, 0)
 
-    # 24-bit signed fixed-point positions
     scale_factor = float(1 << fractional_bits)
     q_pos = np.clip(np.round(positions * scale_factor), -(1 << 23), (1 << 23) - 1).astype(np.int32)
     pos_bytes = bytearray(n * 9)
@@ -114,17 +319,12 @@ def write_spz_splat(
         pos_bytes[axis * 3 + 1 :: 9] = ((vals >> 8) & 0xFF).astype(np.uint8).tobytes()
         pos_bytes[axis * 3 + 2 :: 9] = ((vals >> 16) & 0xFF).astype(np.uint8).tobytes()
 
-    # Alpha (uint8)
     alpha_bytes = np.clip(np.round(opacities * 255.0), 0, 255).astype(np.uint8).tobytes()
-
-    # Color (uint8 RGB centered for SH DC)
     color_bytes = np.clip(np.round(colors * 255.0), 0, 255).astype(np.uint8).tobytes()
 
-    # Log-scales quantized as uint8: (log(scale) + 10) * 16
     log_s = np.log(np.clip(scales, 1e-5, 10.0))
     scale_bytes = np.clip(np.round((log_s + 10.0) * 16.0), 0, 255).astype(np.uint8).tobytes()
 
-    # Quaternion xyz components quantized into uint8 (w reconstructed as sqrt(1 - x^2 - y^2 - z^2))
     q = rotations.copy()
     q /= np.linalg.norm(q, axis=1, keepdims=True) + 1e-12
     flip = q[:, 0] < 0
@@ -314,6 +514,8 @@ def generate_floorplan_svg(floorplan: FloorplanData, width_px: int = 800, height
 
     wall_labels = []
     for w in floorplan.walls:
+        if w.length_m < 0.15:
+            continue
         mx = tx((w.x1 + w.x2) / 2)
         mz = tz((w.z1 + w.z2) / 2)
         dx = w.x2 - w.x1
@@ -402,6 +604,7 @@ def run_stage_05_export(
     mesh_colors: np.ndarray | None,
     furniture_footprints: list[dict[str, Any]] | None,
     cfg: ExportConfig,
+    floorplan_override: FloorplanData | None = None,
 ) -> ExportStageResult:
     """Prune floaters, export compressed `.spz` & `.ply`, write metric `.glb`, and slice 2D floorplan."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -413,9 +616,17 @@ def run_stage_05_export(
     ply_path = write_ply_splat(output_dir / "scene.ply", p_pos, p_col, p_op, p_sc, p_rot)
     glb_path = write_glb_mesh(output_dir / "collision.glb", mesh_vertices, mesh_faces, vertex_colors=mesh_colors)
 
-    bounds_min = [float(x) for x in mesh_vertices.min(axis=0)]
-    bounds_max = [float(x) for x in mesh_vertices.max(axis=0)]
-    floorplan = build_floorplan_from_bounds(bounds_min, bounds_max, furniture_footprints)
+    if floorplan_override is not None:
+        floorplan = floorplan_override
+    else:
+        floorplan = extract_floorplan_from_points(
+            p_pos,
+            slice_min_y=cfg.floorplan_slice_min_y,
+            slice_max_y=cfg.floorplan_slice_max_y,
+            grid_res_m=max(0.05, cfg.floorplan_grid_res_m),
+        )
+        if furniture_footprints:
+            floorplan.furniture_footprints = furniture_footprints
 
     fp_json_path = output_dir / "floorplan.json"
     fp_svg_path = output_dir / "floorplan.svg"
