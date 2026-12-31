@@ -14,11 +14,12 @@ from .schemas import PipelineResult, SfMStageResult, StageMetricRecord, Training
 from .stages.local_sfm import run_local_opencv_sfm_and_mvs
 from .stages.s01_keyframes import run_stage_01_keyframes
 from .stages.s02_sfm import parse_colmap_points3d_txt, run_stage_02_sfm
-from .stages.s03_metric_align import run_stage_03_metric_align
+from .stages.s03_metric_align import estimate_metric_depths_from_colmap, run_stage_03_metric_align
 from .stages.s04_train_splat import run_stage_04_train_splat
 from .stages.s05_export import (
     build_voxel_surface_mesh,
     estimate_surface_splat_scales,
+    extract_tsdf_mesh_open3d,
     run_stage_05_export,
 )
 
@@ -129,16 +130,31 @@ def run_pipeline(
         )
     )
 
-    # Stage 3 — Gravity Alignment, Camera-Height/Depth Metric Scale & Manhattan Walls
+    # Stage 3 — Gravity Alignment, Depth-Anything-V2 Metric Scale & Manhattan Walls
     _emit("03_metric_align", "aligning", 62, {"registered_images": sfm_res.registered_images, "points": len(pts_xyz)})
     t0 = time.perf_counter()
+    sfm_depths, metric_depths = None, None
+    if use_gpu_stack:
+        sfm_depths, metric_depths, cam_c, cam_u = estimate_metric_depths_from_colmap(
+            sparse_model_dir=Path(sfm_res.sparse_model_dir),
+            images_dir=work_dir / "images",
+            points_xyz=pts_xyz,
+            sample_frames=cfg.metric_align.depth_sample_frames,
+        )
+        if cam_c is not None:
+            camera_centers = cam_c
+        if cam_u is not None:
+            camera_ups = cam_u
+
     aligned_xyz, align_res = run_stage_03_metric_align(
         pts_xyz,
         work_dir,
         cfg.metric_align,
+        sfm_depths=sfm_depths,
+        metric_depths=metric_depths,
         camera_centers=camera_centers,
         camera_up_vectors=camera_ups,
-        scale_method="unidepth_v2" if use_gpu_stack else "camera_height_prior",
+        scale_method="depth_anything_v2_metric" if metric_depths is not None else "camera_height_prior",
     )
     result.alignment = align_res
     result.stages.append(
@@ -215,10 +231,19 @@ def run_pipeline(
         )
     )
 
-    # Stage 5 — Export Real Colored Voxel Surface Mesh (.glb) + .spz/.ply Splat + Sliced 2D Floorplan
+    # Stage 5 — Export Smooth Open3D TSDF Mesh (GPU) or Colored Voxel Surface Mesh (CPU) + .spz + 2D Floorplan
     _emit("05_export", "exporting", 90, {"num_gaussians": int(len(pos))})
     t0 = time.perf_counter()
-    mv, mf, mc = build_voxel_surface_mesh(pos, col, voxel_size_m=0.09, max_voxels_per_axis=92)
+    tsdf_mesh = extract_tsdf_mesh_open3d(
+        work_dir / "tsdf_views.npz",
+        voxel_size_m=cfg.export.tsdf_voxel_size_m,
+        sdf_trunc_m=cfg.export.tsdf_sdf_trunc_m,
+        target_triangles=cfg.export.target_mesh_triangles,
+    )
+    if tsdf_mesh is not None:
+        mv, mf, mc = tsdf_mesh
+    else:
+        mv, mf, mc = build_voxel_surface_mesh(pos, col, voxel_size_m=0.09, max_voxels_per_axis=92)
     exp_res = run_stage_05_export(
         output_dir=work_dir,
         positions=pos,

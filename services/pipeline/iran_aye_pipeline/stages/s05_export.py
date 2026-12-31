@@ -51,6 +51,69 @@ def estimate_surface_splat_scales(positions: np.ndarray) -> np.ndarray:
         return np.full((n, 3), 0.035, dtype=np.float32)
 
 
+def extract_tsdf_mesh_open3d(
+    tsdf_views_path: Path,
+    voxel_size_m: float = 0.025,
+    sdf_trunc_m: float = 0.08,
+    target_triangles: int = 80_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fuse multi-view metric RGB+Depth renders into a smooth watertight triangle mesh via Open3D TSDF."""
+    if not tsdf_views_path.exists():
+        return None
+    try:
+        import open3d as o3d
+    except ImportError:
+        return None
+
+    data = np.load(tsdf_views_path)
+    rgbs = data["rgbs"]          # (N, H, W, 3) uint8
+    depths = data["depths"]      # (N, H, W) float32 meters
+    Ks = data["Ks"]              # (N, 3, 3)
+    viewmats = data["viewmats"]  # (N, 4, 4) world-to-camera
+
+    volume = o3d.pipelines.integration.ScalableTSDFVolume(
+        voxel_length=float(voxel_size_m),
+        sdf_trunc=float(sdf_trunc_m),
+        color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
+    )
+
+    for rgb, depth, K, vm in zip(rgbs, depths, Ks, viewmats):
+        h, w = depth.shape
+        o3d_color = o3d.geometry.Image(np.ascontiguousarray(rgb))
+        o3d_depth = o3d.geometry.Image(np.ascontiguousarray(depth))
+        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+            o3d_color,
+            o3d_depth,
+            depth_scale=1.0,
+            depth_trunc=8.0,
+            convert_rgb_to_intensity=False,
+        )
+        intr = o3d.camera.PinholeCameraIntrinsic(
+            w, h, float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+        )
+        volume.integrate(rgbd, intr, vm.astype(np.float64))
+
+    mesh = volume.extract_triangle_mesh()
+    if len(mesh.triangles) < 100:
+        return None
+    mesh.remove_degenerate_triangles()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_duplicated_vertices()
+    mesh.remove_non_manifold_edges()
+    if len(mesh.triangles) > target_triangles:
+        mesh = mesh.simplify_quadric_decimation(target_number_of_triangles=int(target_triangles))
+    mesh.compute_vertex_normals()
+
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.triangles, dtype=np.uint32)
+    cols = (
+        np.asarray(mesh.vertex_colors, dtype=np.float32)
+        if len(mesh.vertex_colors) == len(verts)
+        else np.full((len(verts), 3), 0.85, dtype=np.float32)
+    )
+    return verts, faces, cols
+
+
 def build_voxel_surface_mesh(
     positions: np.ndarray,
     colors: np.ndarray,

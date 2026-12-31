@@ -209,6 +209,127 @@ def apply_alignment_transform(
     return (pts @ rotation_3x3.T) * scale + translation_3
 
 
+def estimate_metric_depths_from_colmap(
+    sparse_model_dir: Path,
+    images_dir: Path,
+    points_xyz: np.ndarray,
+    sample_frames: int = 16,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Extract camera centers/ups from COLMAP and estimate Tier-2 metric scale using
+    `Depth-Anything-V2-Metric-Indoor-Small-hf` when `transformers` + CUDA are available.
+
+    Returns (sfm_depths, metric_depths, camera_centers, camera_up_vectors).
+    """
+    cam_file = sparse_model_dir / "cameras.txt"
+    img_file = sparse_model_dir / "images.txt"
+    if not cam_file.exists() or not img_file.exists():
+        return None, None, None, None
+
+    try:
+        from scipy.spatial.transform import Rotation
+    except ImportError:
+        return None, None, None, None
+
+    cameras: dict[int, tuple[int, int, float, float, float, float]] = {}
+    for line in cam_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = line.split()
+        cid, model = int(p[0]), p[1]
+        w, h = int(p[2]), int(p[3])
+        if model == "PINHOLE":
+            fx, fy, cx, cy = float(p[4]), float(p[5]), float(p[6]), float(p[7])
+        else:
+            fx = fy = float(p[4])
+            cx, cy = float(p[5]), float(p[6])
+        cameras[cid] = (w, h, fx, fy, cx, cy)
+
+    entries: list[tuple[np.ndarray, np.ndarray, int, str]] = []
+    lines = [
+        ln.strip()
+        for ln in img_file.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.startswith("#")
+    ]
+    for i in range(0, len(lines), 2):
+        p = lines[i].split()
+        if len(p) < 10:
+            continue
+        qw, qx, qy, qz = float(p[1]), float(p[2]), float(p[3]), float(p[4])
+        tx, ty, tz = float(p[5]), float(p[6]), float(p[7])
+        cid = int(p[8])
+        name = p[9]
+        if cid not in cameras:
+            continue
+        R = Rotation.from_quat([qx, qy, qz, qw]).as_matrix()
+        t = np.array([tx, ty, tz], dtype=np.float64)
+        entries.append((R, t, cid, name))
+
+    if not entries:
+        return None, None, None, None
+
+    cam_centers = np.array([(-R.T @ t) for R, t, _, _ in entries], dtype=np.float64)
+    cam_ups = np.array([(R.T @ np.array([0.0, -1.0, 0.0])) for R, _, _, _ in entries], dtype=np.float64)
+
+    # Try Tier-2 Zero-Shot Indoor Metric Depth (Depth Anything V2 Metric Indoor)
+    try:
+        import torch
+        from PIL import Image
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+        if not torch.cuda.is_available() or len(points_xyz) < 20:
+            return None, None, cam_centers, cam_ups
+
+        model_id = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf"
+        device = torch.device("cuda")
+        processor = AutoImageProcessor.from_pretrained(model_id)
+        model = AutoModelForDepthEstimation.from_pretrained(model_id).to(device).eval()
+
+        step = max(1, len(entries) // max(sample_frames, 1))
+        sampled = entries[::step][:sample_frames]
+
+        sfm_d_list: list[np.ndarray] = []
+        met_d_list: list[np.ndarray] = []
+        pts = np.asarray(points_xyz, dtype=np.float64)
+
+        with torch.inference_mode():
+            for R, t, cid, name in sampled:
+                img_path = images_dir / name
+                if not img_path.exists():
+                    continue
+                pil_img = Image.open(img_path).convert("RGB")
+                inputs = processor(images=pil_img, return_tensors="pt").to(device)
+                pred_depth = model(**inputs).predicted_depth
+                pred_depth = torch.nn.functional.interpolate(
+                    pred_depth.unsqueeze(1),
+                    size=(pil_img.height, pil_img.width),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze().cpu().numpy()
+
+                w, h, fx, fy, cx, cy = cameras[cid]
+                sx, sy = pil_img.width / float(w), pil_img.height / float(h)
+                x_cam = (R @ pts.T).T + t.reshape(1, 3)
+                in_front = x_cam[:, 2] > 0.1
+                if not np.any(in_front):
+                    continue
+                xc = x_cam[in_front]
+                u = np.round((fx * xc[:, 0] / xc[:, 2] + cx) * sx).astype(np.int32)
+                v = np.round((fy * xc[:, 1] / xc[:, 2] + cy) * sy).astype(np.int32)
+                inside = (u >= 0) & (u < pil_img.width) & (v >= 0) & (v < pil_img.height)
+                if not np.any(inside):
+                    continue
+                sfm_d_list.append(xc[inside, 2])
+                met_d_list.append(pred_depth[v[inside], u[inside]])
+
+        if sfm_d_list:
+            return np.concatenate(sfm_d_list), np.concatenate(met_d_list), cam_centers, cam_ups
+    except Exception:
+        pass
+
+    return None, None, cam_centers, cam_ups
+
+
 def run_stage_03_metric_align(
     points_xyz: np.ndarray,
     work_dir: Path,

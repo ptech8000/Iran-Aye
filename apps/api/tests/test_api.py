@@ -93,3 +93,34 @@ def test_create_scan_and_stage_webhook(client: TestClient):
     assert upd.json()["status"] == "sfm"
 
     client.delete(f"/api/scans/{scan_id}")
+
+
+def test_import_colab_gpu_bundle_zip(client: TestClient):
+    import io
+    import zipfile
+    from pathlib import Path
+    from app.config import settings
+
+    demo_dir = settings.storage_dir / "scans" / DEMO_SCAN_ID
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for fname in ("scene.spz", "collision.glb", "floorplan.svg", "floorplan.json"):
+            zf.write(demo_dir / fname, arcname=fname)
+    buf.seek(0)
+
+    created = client.post("/api/scans", json={"title": "Colab GPU Import Test", "profile": "production"})
+    assert created.status_code == 201
+    scan_id = created.json()["id"]
+
+    imp = client.post(
+        f"/api/scans/{scan_id}/import-bundle",
+        files={"file": ("iran_aye_bundle.zip", buf.getvalue(), "application/zip")},
+    )
+    assert imp.status_code == 200
+    body = imp.json()
+    assert body["status"] == "ready"
+    assert body["scene_asset"]["splat_url"].endswith("scene.spz")
+    assert body["scene_asset"]["mesh_url"].endswith("collision.glb")
+    assert body["scene_asset"]["estimated_floor_area_sqm"] == pytest.approx(22.68, abs=0.1)
+
+    client.delete(f"/api/scans/{scan_id}")

@@ -34,6 +34,9 @@ gpu_image = (
         "pycolmap",
         "gsplat>=1.4.0",
         "open3d>=0.18.0",
+        "transformers>=4.44",
+        "timm>=1.0",
+        "pillow",
         "trimesh",
         "shapely",
         "opencv-python-headless",
@@ -43,6 +46,7 @@ gpu_image = (
         "pydantic>=2.6",
         "fastapi[standard]",
     )
+    .run_commands("pip install --no-deps git+https://github.com/cvg/LightGlue.git")
     .add_local_dir("services/pipeline", remote_path="/workspace/services/pipeline")
 )
 

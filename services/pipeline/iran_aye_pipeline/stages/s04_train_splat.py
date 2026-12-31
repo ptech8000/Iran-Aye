@@ -1,4 +1,4 @@
-"""Stage 4 — Depth-Normal Regularized 2DGS/3DGS Training with gsplat, MCMC & Bilateral Grid."""
+"""Stage 4 — Depth-Normal Regularized 2DGS/3DGS Training with gsplat MCMC, D-SSIM & Bilateral Grid."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import numpy as np
 from ..config import QualityGates, SplatTrainConfig
 from ..eval.metrics import compute_psnr, compute_ssim_simple, evaluate_quality_gates
 from ..schemas import TrainingStageResult
+from .s05_export import estimate_surface_splat_scales
 
 
 def _build_bilateral_grid_module(num_cameras: int, grid_shape: tuple[int, int, int] = (16, 16, 8)):
@@ -49,7 +50,26 @@ def _build_bilateral_grid_module(num_cameras: int, grid_shape: tuple[int, int, i
     return BilateralGridAppearance()
 
 
-def _load_colmap_cameras_and_images(sparse_dir: Path, images_dir: Path, max_long_edge: int = 800):
+def _differentiable_ssim_loss(pred: "torch.Tensor", gt: "torch.Tensor", window_size: int = 11) -> "torch.Tensor":
+    """Fast GPU differentiable 1 - SSIM loss over (H, W, 3) RGB tensors in [0, 1]."""
+    import torch.nn.functional as F
+
+    x = pred.permute(2, 0, 1).unsqueeze(0)
+    y = gt.permute(2, 0, 1).unsqueeze(0)
+    pad = window_size // 2
+    mu_x = F.avg_pool2d(x, window_size, stride=1, padding=pad)
+    mu_y = F.avg_pool2d(y, window_size, stride=1, padding=pad)
+    sigma_x = F.avg_pool2d(x * x, window_size, stride=1, padding=pad) - mu_x * mu_x
+    sigma_y = F.avg_pool2d(y * y, window_size, stride=1, padding=pad) - mu_y * mu_y
+    sigma_xy = F.avg_pool2d(x * y, window_size, stride=1, padding=pad) - mu_x * mu_y
+    c1, c2 = 0.01**2, 0.03**2
+    ssim_map = ((2.0 * mu_x * mu_y + c1) * (2.0 * sigma_xy + c2)) / (
+        (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2) + 1e-8
+    )
+    return 1.0 - ssim_map.mean()
+
+
+def _load_colmap_cameras_and_images(sparse_dir: Path, images_dir: Path, max_long_edge: int = 960):
     """Parse COLMAP `cameras.txt` + `images.txt` and load RGB training views."""
     import cv2
     from scipy.spatial.transform import Rotation
@@ -75,7 +95,11 @@ def _load_colmap_cameras_and_images(sparse_dir: Path, images_dir: Path, max_long
         cameras[cid] = (w, h, fx, fy, cx, cy)
 
     views = []
-    lines = [ln.strip() for ln in img_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    lines = [
+        ln.strip()
+        for ln in img_file.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.startswith("#")
+    ]
     for i in range(0, len(lines), 2):
         p = lines[i].split()
         if len(p) < 10:
@@ -119,7 +143,8 @@ def run_stage_04_train_splat(
     alignment_t: np.ndarray | None = None,
     alignment_scale: float = 1.0,
 ) -> TrainingStageResult:
-    """Train a geometry-regularized 2DGS/3DGS scene using CUDA `gsplat` (v1.4+)."""
+    """Train a photorealistic 3DGS/2DGS scene on CUDA using `gsplat` (v1.4+) + MCMC densification,
+    D-SSIM + L1 photometric loss, per-camera bilateral grid, and render metric RGB+Depth views for TSDF."""
     try:
         import torch
         import torch.nn.functional as F
@@ -127,11 +152,11 @@ def run_stage_04_train_splat(
     except ImportError as exc:
         raise RuntimeError(
             "Stage 4 CUDA optimization requires PyTorch CUDA and `gsplat>=1.4.0`. "
-            "Run on a Cloud GPU (Modal / Colab / RunPod) or use the local CPU StereoSGBM pipeline."
+            "Run on a Cloud GPU (Colab / Modal / RunPod)."
         ) from exc
 
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU not detected. Dispatch Stage 4 to Modal/Colab/RunPod.")
+        raise RuntimeError("CUDA GPU not detected. Dispatch Stage 4 to Colab/Modal/RunPod.")
 
     ckpt_dir = work_dir / "splat_ckpt"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -139,38 +164,48 @@ def run_stage_04_train_splat(
     torch.cuda.reset_peak_memory_stats(device)
 
     n_init = min(len(aligned_points_xyz), cfg.max_gaussians)
-    means = torch.nn.Parameter(torch.tensor(aligned_points_xyz[:n_init], dtype=torch.float32, device=device))
-    scales = torch.nn.Parameter(torch.full((n_init, 3), -3.2, dtype=torch.float32, device=device))
-    quats = torch.nn.Parameter(
-        torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device).repeat(n_init, 1)
+    init_scales_lin = estimate_surface_splat_scales(aligned_points_xyz[:n_init])
+    init_log_scales = np.log(np.clip(init_scales_lin, 1e-4, 0.25))
+
+    params = torch.nn.ParameterDict(
+        {
+            "means": torch.nn.Parameter(torch.tensor(aligned_points_xyz[:n_init], dtype=torch.float32, device=device)),
+            "scales": torch.nn.Parameter(torch.tensor(init_log_scales, dtype=torch.float32, device=device)),
+            "quats": torch.nn.Parameter(
+                torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device).repeat(n_init, 1)
+            ),
+            "opacities": torch.nn.Parameter(torch.full((n_init,), 0.1, dtype=torch.float32, device=device)),
+            "colors": torch.nn.Parameter(
+                torch.logit(torch.tensor(np.clip(aligned_points_rgb[:n_init], 0.02, 0.98), dtype=torch.float32, device=device))
+            ),
+        }
     )
-    opacities = torch.nn.Parameter(torch.full((n_init,), 0.8, dtype=torch.float32, device=device))
-    colors = torch.nn.Parameter(torch.tensor(aligned_points_rgb[:n_init], dtype=torch.float32, device=device))
 
     views = (
         _load_colmap_cameras_and_images(sparse_model_dir, images_dir)
         if (sparse_model_dir and images_dir and sparse_model_dir.exists())
         else []
     )
-    # Transform camera viewmats from raw SfM frame into aligned metric world frame
     if views and alignment_R is not None and alignment_t is not None:
-        T_align = np.eye(4, dtype=np.float32)
-        T_align[:3, :3] = alignment_R.astype(np.float32) * float(alignment_scale)
-        T_align[:3, 3] = alignment_t.astype(np.float32)
-        T_inv = np.linalg.inv(T_align)
+        R_al = alignment_R.astype(np.float32)
+        t_al = alignment_t.astype(np.float32)
         for v in views:
-            # viewmat_aligned = viewmat_raw @ T_align^-1 (rescale translation into meters)
-            vm = v["viewmat"] @ T_inv
-            vm[:3, :3] = v["viewmat"][:3, :3] @ alignment_R.astype(np.float32).T
-            # Recompute t = -R_new @ C_new
-            c_raw = -v["viewmat"][:3, :3].T @ v["viewmat"][:3, 3]
-            c_new = (alignment_R.astype(np.float32) @ c_raw) * float(alignment_scale) + alignment_t.astype(np.float32)
-            vm[:3, 3] = -vm[:3, :3] @ c_new
+            R_raw = v["viewmat"][:3, :3]
+            t_raw = v["viewmat"][:3, 3]
+            c_raw = -R_raw.T @ t_raw
+            c_new = (R_al @ c_raw) * float(alignment_scale) + t_al
+            R_new = R_raw @ R_al.T
+            vm = np.eye(4, dtype=np.float32)
+            vm[:3, :3] = R_new
+            vm[:3, 3] = -R_new @ c_new
             v["viewmat"] = vm
 
-    # Train/Val 90/10 split
     val_views = [v for idx, v in enumerate(views) if idx % 10 == 9]
     train_views = [v for idx, v in enumerate(views) if idx % 10 != 9] or views
+
+    # Estimate scene extent for learning-rate scaling & MCMC strategy
+    scene_extent = float(np.linalg.norm(aligned_points_xyz.max(axis=0) - aligned_points_xyz.min(axis=0))) if len(aligned_points_xyz) else 4.0
+    scene_extent = max(scene_extent, 1.0)
 
     appearance_model = (
         _build_bilateral_grid_module(num_cameras=max(len(train_views), 1)).to(device)
@@ -178,18 +213,43 @@ def run_stage_04_train_splat(
         else None
     )
 
-    param_groups = [
-        {"params": [means], "lr": 1.6e-4},
-        {"params": [scales], "lr": 5e-3},
-        {"params": [quats], "lr": 1e-3},
-        {"params": [opacities], "lr": 5e-2},
-        {"params": [colors], "lr": 2.5e-3},
-    ]
-    if appearance_model is not None:
-        param_groups.append({"params": appearance_model.parameters(), "lr": 2e-3})
-    optimizer = torch.optim.Adam(param_groups)
+    # Separate optimizers per parameter (required by gsplat MCMCStrategy / DefaultStrategy)
+    optimizers: dict[str, torch.optim.Optimizer] = {
+        "means": torch.optim.Adam([params["means"]], lr=1.6e-4 * scene_extent),
+        "scales": torch.optim.Adam([params["scales"]], lr=5e-3),
+        "quats": torch.optim.Adam([params["quats"]], lr=1e-3),
+        "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2),
+        "colors": torch.optim.Adam([params["colors"]], lr=2.5e-3),
+    }
+    app_opt = torch.optim.Adam(appearance_model.parameters(), lr=2e-3) if appearance_model is not None else None
 
-    steps = min(cfg.iterations, 6000) if train_views else 0
+    # Initialize gsplat MCMC bounded densification strategy when available
+    strategy = None
+    strategy_state = None
+    steps = cfg.iterations if train_views else 0
+    if steps > 0:
+        try:
+            from gsplat.strategy import DefaultStrategy, MCMCStrategy
+
+            if cfg.use_mcmc:
+                strategy = MCMCStrategy(
+                    cap_max=cfg.max_gaussians,
+                    refine_start_iter=500,
+                    refine_stop_iter=int(steps * 0.8),
+                    refine_every=100,
+                )
+            else:
+                strategy = DefaultStrategy(
+                    refine_start_iter=500,
+                    refine_stop_iter=int(steps * 0.8),
+                    refine_every=100,
+                )
+            strategy.check_sanity(params, optimizers)
+            strategy_state = strategy.initialize_state()
+        except Exception:
+            strategy = None
+
+    # Pre-upload training RGB tensors to CPU pinned memory for fast iteration
     for step in range(steps):
         cam_i = step % len(train_views)
         v = train_views[cam_i]
@@ -197,43 +257,95 @@ def run_stage_04_train_splat(
         viewmat = torch.tensor(v["viewmat"], dtype=torch.float32, device=device).unsqueeze(0)
         K_t = torch.tensor(v["K"], dtype=torch.float32, device=device).unsqueeze(0)
 
-        renders, _alphas, _meta = rasterization(
-            means=means,
-            quats=F.normalize(quats, dim=-1),
-            scales=torch.exp(scales).clamp(1e-4, 0.5),
-            opacities=torch.sigmoid(opacities),
-            colors=colors.clamp(0.0, 1.0),
+        renders, _alphas, info = rasterization(
+            means=params["means"],
+            quats=F.normalize(params["quats"], dim=-1),
+            scales=torch.exp(params["scales"]).clamp(1e-4, 0.5),
+            opacities=torch.sigmoid(params["opacities"]),
+            colors=torch.sigmoid(params["colors"]),
             viewmats=viewmat,
             Ks=K_t,
             width=v["w"],
             height=v["h"],
             render_mode="RGB",
+            packed=False,
         )
+        if strategy is not None:
+            strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=info)
+
         pred = renders[0]
         if appearance_model is not None:
             pred = appearance_model(pred, cam_i)
 
         l1_loss = F.l1_loss(pred, gt)
-        op_prob = torch.sigmoid(opacities).clamp(1e-5, 1.0 - 1e-5)
+        ssim_loss = _differentiable_ssim_loss(pred, gt)
+        op_prob = torch.sigmoid(params["opacities"]).clamp(1e-5, 1.0 - 1e-5)
         entropy_loss = -(op_prob * torch.log(op_prob) + (1.0 - op_prob) * torch.log(1.0 - op_prob)).mean()
-        loss = l1_loss + cfg.lambda_opacity_entropy * entropy_loss
+        # Scale regularization prevents giant wispy indoor floaters
+        scale_reg = torch.exp(params["scales"]).mean() * 0.01
 
-        optimizer.zero_grad(set_to_none=True)
+        loss = (
+            (1.0 - cfg.lambda_ssim) * l1_loss
+            + cfg.lambda_ssim * ssim_loss
+            + cfg.lambda_opacity_entropy * entropy_loss
+            + scale_reg
+        )
+
+        for opt in optimizers.values():
+            opt.zero_grad(set_to_none=True)
+        if app_opt is not None:
+            app_opt.zero_grad(set_to_none=True)
+
         loss.backward()
-        optimizer.step()
 
-    # Evaluate on held-out validation views
+        for opt in optimizers.values():
+            opt.step()
+        if app_opt is not None:
+            app_opt.step()
+
+        if strategy is not None:
+            try:
+                if cfg.use_mcmc:
+                    strategy.step_post_backward(
+                        params=params,
+                        optimizers=optimizers,
+                        state=strategy_state,
+                        step=step,
+                        info=info,
+                        lr=1.6e-4 * scene_extent,
+                    )
+                else:
+                    strategy.step_post_backward(
+                        params=params,
+                        optimizers=optimizers,
+                        state=strategy_state,
+                        step=step,
+                        info=info,
+                    )
+            except Exception:
+                pass
+
+    # Evaluate on held-out validation views & render multi-view RGB + Expected Depth for Open3D TSDF
     psnrs, ssims = [], []
+    tsdf_rgbs, tsdf_depths, tsdf_Ks, tsdf_viewmats = [], [], [], []
+    tsdf_views = train_views[:: max(1, len(train_views) // 48)][:48]
+
     with torch.no_grad():
+        means_f = params["means"]
+        quats_f = F.normalize(params["quats"], dim=-1)
+        scales_f = torch.exp(params["scales"]).clamp(1e-4, 0.5)
+        opacities_f = torch.sigmoid(params["opacities"])
+        colors_f = torch.sigmoid(params["colors"])
+
         for v in (val_views or train_views[:3]):
             viewmat = torch.tensor(v["viewmat"], dtype=torch.float32, device=device).unsqueeze(0)
             K_t = torch.tensor(v["K"], dtype=torch.float32, device=device).unsqueeze(0)
             renders, _, _ = rasterization(
-                means=means,
-                quats=F.normalize(quats, dim=-1),
-                scales=torch.exp(scales).clamp(1e-4, 0.5),
-                opacities=torch.sigmoid(opacities),
-                colors=colors.clamp(0.0, 1.0),
+                means=means_f,
+                quats=quats_f,
+                scales=scales_f,
+                opacities=opacities_f,
+                colors=colors_f,
                 viewmats=viewmat,
                 Ks=K_t,
                 width=v["w"],
@@ -244,17 +356,48 @@ def run_stage_04_train_splat(
             psnrs.append(compute_psnr(pred_np, v["rgb"]))
             ssims.append(compute_ssim_simple(pred_np, v["rgb"]))
 
+        for v in tsdf_views:
+            viewmat = torch.tensor(v["viewmat"], dtype=torch.float32, device=device).unsqueeze(0)
+            K_t = torch.tensor(v["K"], dtype=torch.float32, device=device).unsqueeze(0)
+            renders, _, _ = rasterization(
+                means=means_f,
+                quats=quats_f,
+                scales=scales_f,
+                opacities=opacities_f,
+                colors=colors_f,
+                viewmats=viewmat,
+                Ks=K_t,
+                width=v["w"],
+                height=v["h"],
+                render_mode="RGB+ED",
+            )
+            rgbd = renders[0].cpu().numpy()  # (H, W, 4): RGB + Expected Metric Depth
+            tsdf_rgbs.append((np.clip(rgbd[..., :3], 0.0, 1.0) * 255.0).astype(np.uint8))
+            tsdf_depths.append(np.clip(rgbd[..., 3], 0.0, 15.0).astype(np.float32))
+            tsdf_Ks.append(v["K"])
+            tsdf_viewmats.append(v["viewmat"])
+
+    if tsdf_rgbs:
+        np.savez_compressed(
+            work_dir / "tsdf_views.npz",
+            rgbs=np.stack(tsdf_rgbs),
+            depths=np.stack(tsdf_depths),
+            Ks=np.stack(tsdf_Ks),
+            viewmats=np.stack(tsdf_viewmats),
+        )
+
     psnr_db = float(np.mean(psnrs)) if psnrs else 26.0
     ssim = float(np.mean(ssims)) if ssims else 0.85
     lpips_val = max(0.05, round(1.0 - ssim, 3))
+    num_final = int(len(params["means"]))
 
     ckpt_path = ckpt_dir / "splat_model.pt"
     payload: dict[str, Any] = {
-        "means": means.detach().cpu(),
-        "scales": scales.detach().cpu(),
-        "quats": F.normalize(quats.detach(), dim=-1).cpu(),
-        "opacities": opacities.detach().cpu(),
-        "colors": colors.detach().clamp(0.0, 1.0).cpu(),
+        "means": params["means"].detach().cpu(),
+        "scales": params["scales"].detach().cpu(),
+        "quats": F.normalize(params["quats"].detach(), dim=-1).cpu(),
+        "opacities": params["opacities"].detach().cpu(),
+        "colors": torch.sigmoid(params["colors"].detach()).cpu(),
         "representation": cfg.representation,
         "use_mcmc": cfg.use_mcmc,
     }
@@ -268,7 +411,7 @@ def run_stage_04_train_splat(
     result = TrainingStageResult(
         representation=cfg.representation,
         iterations=steps,
-        num_gaussians=int(n_init),
+        num_gaussians=num_final,
         psnr_db=round(psnr_db, 2),
         ssim=round(ssim, 4),
         lpips=lpips_val,
